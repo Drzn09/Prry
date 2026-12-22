@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<title>Parry Everything</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+  :root {
+    --fondo:#eceff4; --cubo:#5b6475; --neon:#00b36b; --boss:#c2406c; --parry:#e0a400; --texto:#1d2230;
+    --boton:#1d2230; --boton-texto:#eceff4;
+    box-sizing:border-box; padding-top:env(safe-area-inset-top,0px); padding-bottom:env(safe-area-inset-bottom,0px);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --fondo:#12151c; --cubo:#c9d0de; --neon:#3dffb0; --boss:#ff6f9c; --parry:#ffd23f; --texto:#e6e9f0;
+      --boton:#e6e9f0; --boton-texto:#12151c;
+    }
+  }
+  html,body { height:100%; margin:0; background:var(--fondo); color:var(--texto);
+    font-family:"Trebuchet MS",system-ui,sans-serif; overflow:hidden;
+    touch-action:none; user-select:none; -webkit-user-select:none; -webkit-touch-callout:none; }
+  canvas { display:block; width:100%; height:100%; }
+  #menu { position:fixed; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center;
+    gap:14px; background:var(--fondo); text-align:center; padding:24px; }
+  #menu h1 { margin:0; font-size:2rem; } #menu p { margin:0; max-width:30ch; line-height:1.4; }
+  button { font:inherit; font-weight:700; padding:14px 26px; border:0; border-radius:999px;
+    background:var(--boton); color:var(--boton-texto); }
+  #calibrar { position:fixed; top:calc(env(safe-area-inset-top,0px) + 12px); right:12px; padding:8px 16px;
+    font-size:.85rem; display:none; }
+  #estado { position:fixed; bottom:calc(env(safe-area-inset-bottom,0px) + 14px); left:12px; right:12px;
+    text-align:center; font-size:.85rem; opacity:.7; }
+</style>
+</head>
+<body>
+<canvas id="lienzo"></canvas>
+<button id="calibrar">Calibrar</button>
+<div id="estado"></div>
+<div id="menu">
+  <h1>Parry Everything</h1>
+  <p>Mitad izquierda: parry. Mitad derecha: ataque. Sostén el celular como lo vas a jugar y toca Empezar.</p>
+  <button id="empezar">Empezar</button>
+</div>
+
+<script>
+/* ============ 1. LIENZO ============ */
+const lienzo = document.getElementById('lienzo');
+const ctx = lienzo.getContext('2d');
+function ajustar() { lienzo.width = innerWidth; lienzo.height = innerHeight; }
+ajustar(); addEventListener('resize', ajustar);
+
+/* ============ 2. PERILLAS ============ */
+const TAMANO = 44, ACELERACION = 2600, FRICCION = 0.985, REBOTE = 0.5, INCLINACION_MAX = 30;
+const VEL_DASH = 1500, T_ATAQUE = 0.35, T_RECUPERACION = 0.5, RADIO_DEDO = 70;
+const VENTANA_PERFECTA = 0.15;  // segundos desde que tocas parry hasta el golpe para que sea PERFECTO
+const VEL_ONDA = 620;           // qué tan rápido viaja el ataque del boss
+const T_AVISO = 0.5;            // cuánto se ilumina el boss antes de atacar
+const BOSS_TAM = 108;           // tamaño del boss (9 cuadritos de 12px)
+// Vida en CUARTOS de corazón (números enteros): 1 corazón = 4
+const VIDA_JUGADOR = 28, VIDA_BOSS = 40;
+
+/* ============ 3. ESTADO ============ */
+const cubo = { x: innerWidth / 2, y: innerHeight * 0.75, vx: 0, vy: 0 };
+const estela = [];
+let mira = { x: 0, y: -1 };
+let estado = 'normal', tiempoEstado = 0;   // normal | ataque | recuperacion | parry
+function cambiarEstado(n) { estado = n; tiempoEstado = 0; }
+
+let vidaJ = VIDA_JUGADOR, vidaB = VIDA_BOSS;
+let bossFase = 'idle', bossT = 2, golpeCD = 0;
+let ondas = [], particulas = [], flood = null;
+let sacudida = 0, congelar = 0, fin = 0, mensaje = '';
+const jefe = () => ({ x: lienzo.width / 2, y: lienzo.height / 2 });
+
+// Pixel art del boss: '#' = cuadrito encendido, '.' = hueco
+const BOSS_PIX = ["..#####..", ".#######.", "##.###.##", "#########", "##.#.#.##",
+                  "#########", ".#######.", ".##.#.##.", "..#...#.."];
+
+let K = {};   // colores del tema (se leen cada frame)
+function leerColores() {
+  const c = getComputedStyle(document.documentElement);
+  for (const n of ['cubo','neon','boss','parry','texto']) K[n] = c.getPropertyValue('--' + n).trim();
+}
+
+/* ============ 4. CONTROLES ============ */
+let cero = { beta: 0, gamma: 0 }, actual = { beta: 0, gamma: 0 }, hayGiroscopio = false, permiso = 'no-necesario';
+addEventListener('deviceorientation', (e) => {
+  if (e.beta === null || e.gamma === null) return;
+  hayGiroscopio = true; actual.beta = e.beta; actual.gamma = e.gamma;
+});
+function calibrar() { cero.beta = actual.beta; cero.gamma = actual.gamma; cubo.vx = 0; cubo.vy = 0; }
+
+/* La pantalla son dos mitades invisibles: izquierda = parry, derecha = ataque. */
+const toques = {};
+addEventListener('pointerdown', (e) => {
+  if (e.target.tagName === 'BUTTON') return;
+  const rol = e.clientX < innerWidth / 2 ? 'parry' : 'ataque';
+  toques[e.pointerId] = { rol, x0: e.clientX, y0: e.clientY, x: e.clientX, y: e.clientY };
+  if (rol === 'ataque') atacar(); else empezarParry();
+});
+addEventListener('pointermove', (e) => { const t = toques[e.pointerId]; if (t) { t.x = e.clientX; t.y = e.clientY; } });
+function soltar(e) {
+  const t = toques[e.pointerId]; if (!t) return;
+  if (t.rol === 'parry') soltarParry();
+  delete toques[e.pointerId];
+}
+addEventListener('pointerup', soltar); addEventListener('pointercancel', soltar);
+// Para probar en compu: Espacio = ataque, F (mantener) = parry
+addEventListener('keydown', (e) => { if (e.repeat) return; if (e.code === 'Space') atacar(); if (e.code === 'KeyF') empezarParry(); });
+addEventListener('keyup', (e) => { if (e.code === 'KeyF') soltarParry(); });
+
+const limitar = (v) => Math.max(-1, Math.min(1, v));
+function empuje() {
+  if (hayGiroscopio) return { x: limitar((actual.gamma - cero.gamma) / INCLINACION_MAX),
+                              y: limitar((actual.beta - cero.beta) / INCLINACION_MAX) };
+  for (const id in toques) { const t = toques[id];   // sin giroscopio: el dedo es un joystick
+    return { x: limitar((t.x - t.x0) / RADIO_DEDO), y: limitar((t.y - t.y0) / RADIO_DEDO) }; }
+  return { x: 0, y: 0 };
+}
+
+/* ============ 5. ACCIONES ============ */
+function atacar() {
+  if (estado !== 'normal' || fin > 0) return;
+  cubo.vx = mira.x * VEL_DASH; cubo.vy = mira.y * VEL_DASH;
+  cambiarEstado('ataque');
+  explosion(cubo.x, cubo.y, -mira.x, -mira.y, K.neon, 14, 300);   // pequeño polvito al salir
+}
+function empezarParry() { if (estado === 'normal' && fin <= 0) cambiarEstado('parry'); }
+function soltarParry() { if (estado === 'parry') cambiarEstado('normal'); }
+function danoJugador(n) { vidaJ = Math.max(0, vidaJ - n); sacudida = Math.max(sacudida, 0.25); }
+
+/* ============ 6. PARTÍCULAS ============
+   Cada explosión son muchos cuadritos. Cada uno sale en una dirección al azar (anillo),
+   MÁS un empujón extra en la dirección (dx,dy) por donde vino el golpe. */
+function explosion(x, y, dx, dy, color, n, fuerza) {
+  const cols = [color, color, color, K.cubo, K.boss];
+  for (let i = 0; i < n && particulas.length < 450; i++) {
+    const a = Math.random() * 6.283, sp = 120 + Math.random() * fuerza, fw = Math.random() * fuerza * 0.9;
+    particulas.push({ x, y, vx: Math.cos(a) * sp + dx * fw, vy: Math.sin(a) * sp + dy * fw,
+      t: 0, max: 0.7 + Math.random() * 0.9, s: 3 + (Math.random() * 5 | 0), c: cols[Math.random() * cols.length | 0] });
+  }
+}
+function actualizarParticulas(dt) {
+  const f = Math.pow(0.94, dt * 60);
+  for (const p of particulas) {
+    p.vx *= f; p.vy *= f; p.x += p.vx * dt; p.y += p.vy * dt; p.t += dt;
+    if (p.x < 0 || p.x > lienzo.width) { p.vx *= -0.6; p.x = Math.max(0, Math.min(lienzo.width, p.x)); }
+    if (p.y < 0 || p.y > lienzo.height) { p.vy *= -0.6; p.y = Math.max(0, Math.min(lienzo.height, p.y)); }
+  }
+  particulas = particulas.filter(p => p.t < p.max);
+}
+
+/* ============ 7. EL CICLO ============ */
+function reiniciar() {
+  vidaJ = VIDA_JUGADOR; vidaB = VIDA_BOSS; ondas = []; particulas = []; bossFase = 'idle'; bossT = 2;
+  cubo.x = lienzo.width / 2; cubo.y = lienzo.height * 0.75; cubo.vx = cubo.vy = 0; cambiarEstado('normal'); fin = 0;
+}
+
+function resolverOnda(o, dist) {
+  o.hit = true;
+  const B = jefe(), nx = (cubo.x - B.x) / (dist || 1), ny = (cubo.y - B.y) / (dist || 1);
+  if (estado === 'parry' && tiempoEstado <= VENTANA_PERFECTA) {        // PARRY PERFECTO
+    congelar = 0.09; sacudida = 0.5; vidaB = Math.max(0, vidaB - 4); o.r = 1e9;
+    flood = { x: cubo.x, y: cubo.y, t: 0, color: K.parry };
+    explosion(cubo.x, cubo.y, -nx, -ny, K.parry, 130, 1000);
+  } else if (estado === 'parry') {                                       // parry sostenido
+    danoJugador(1); explosion(cubo.x, cubo.y, nx, ny, K.parry, 25, 400);
+  } else if (estado === 'ataque') {                                      // ataque vs ataque
+    danoJugador(1); vidaB = Math.max(0, vidaB - 1); sacudida = 0.3;
+    explosion(cubo.x, cubo.y, nx, ny, K.neon, 50, 600); cubo.vx = nx * 900; cubo.vy = ny * 900;
+  } else {                                                               // te pegó
+    danoJugador(4); explosion(cubo.x, cubo.y, nx, ny, K.boss, 60, 700); cubo.vx = nx * 700; cubo.vy = ny * 700;
+  }
+}
+
+function actualizar(dt) {
+  actualizarParticulas(dt);
+  if (flood) { flood.t += dt; if (flood.t > 1.5) flood = null; }
+  sacudida = Math.max(0, sacudida - dt);
+  if (congelar > 0) { congelar -= dt; return; }          // “hit stop”: el tiempo se congela un instante
+  if (fin > 0) { fin -= dt; if (fin <= 0) reiniciar(); return; }
+
+  const e = empuje(), fuerza = Math.hypot(e.x, e.y), vel = Math.hypot(cubo.vx, cubo.vy);
+  if (fuerza > 0.15) mira = { x: e.x / fuerza, y: e.y / fuerza };
+  else if (vel > 150) mira = { x: cubo.vx / vel, y: cubo.vy / vel };
+
+  tiempoEstado += dt;
+  if (estado === 'ataque' && tiempoEstado >= T_ATAQUE) cambiarEstado('recuperacion');
+  else if (estado === 'recuperacion' && tiempoEstado >= T_RECUPERACION) cambiarEstado('normal');
+
+  cubo.vx += e.x * ACELERACION * dt; cubo.vy += e.y * ACELERACION * dt;
+  const f = Math.pow(FRICCION, dt * 60); cubo.vx *= f; cubo.vy *= f;
+  cubo.x += cubo.vx * dt; cubo.y += cubo.vy * dt;
+  const m = TAMANO / 2;
+  if (cubo.x < m) { cubo.x = m; cubo.vx *= -REBOTE; } if (cubo.x > lienzo.width - m) { cubo.x = lienzo.width - m; cubo.vx *= -REBOTE; }
+  if (cubo.y < m) { cubo.y = m; cubo.vy *= -REBOTE; } if (cubo.y > lienzo.height - m) { cubo.y = lienzo.height - m; cubo.vy *= -REBOTE; }
+
+  // --- el cubo vs el cuerpo del boss ---
+  const B = jefe(); golpeCD = Math.max(0, golpeCD - dt);
+  const dx = cubo.x - B.x, dy = cubo.y - B.y, lim = (BOSS_TAM + TAMANO) / 2;
+  if (Math.abs(dx) < lim && Math.abs(dy) < lim) {
+    const v = Math.hypot(cubo.vx, cubo.vy) || 1, ux = cubo.vx / v, uy = cubo.vy / v;   // por dónde vino el golpe
+    if (lim - Math.abs(dx) < lim - Math.abs(dy)) { cubo.x = B.x + Math.sign(dx || 1) * lim; cubo.vx *= -REBOTE; }
+    else { cubo.y = B.y + Math.sign(dy || 1) * lim; cubo.vy *= -REBOTE; }
+    if (estado === 'ataque' && golpeCD <= 0) {
+      vidaB = Math.max(0, vidaB - 4); golpeCD = 0.4; sacudida = 0.35; congelar = 0.05;
+      explosion(B.x + dx * 0.5, B.y + dy * 0.5, ux, uy, K.neon, 100, 950);   // ¡la explosión!
+      cambiarEstado('recuperacion');
+    }
+  }
+
+  // --- el boss: avisa (se ilumina) y luego lanza una onda ---
+  bossT -= dt;
+  if (bossFase === 'idle' && bossT <= 0) { bossFase = 'aviso'; bossT = T_AVISO; }
+  else if (bossFase === 'aviso' && bossT <= 0) { ondas.push({ r: 0, hit: false }); bossFase = 'idle'; bossT = 2.2 + Math.random() * 1.6; }
+  const maxR = Math.hypot(lienzo.width, lienzo.height);
+  for (const o of ondas) {
+    o.r += VEL_ONDA * dt;
+    if (!o.hit) { const d = Math.hypot(cubo.x - B.x, cubo.y - B.y); if (o.r >= d) resolverOnda(o, d); }
+  }
+  ondas = ondas.filter(o => o.r < maxR);
+
+  estela.push({ x: cubo.x, y: cubo.y, estado }); if (estela.length > 10) estela.shift();
+  if (vidaJ <= 0 || vidaB <= 0) { fin = 1.6; mensaje = vidaB <= 0 ? '¡Ganaste!' : 'Perdiste'; }
+}
+
+function dibujar() {
+  const W = lienzo.width, H = lienzo.height, B = jefe();
+  ctx.clearRect(0, 0, W, H);
+  ctx.save();
+  if (sacudida > 0) ctx.translate((Math.random() - 0.5) * sacudida * 30, (Math.random() - 0.5) * sacudida * 30);
+
+  // Inundación de color (parry perfecto): una mancha orgánica que crece desde donde parreaste
+  if (flood) {
+    const t = flood.t, r = Math.hypot(W, H) * (1 - Math.pow(1 - Math.min(t / 0.45, 1), 3));
+    ctx.globalAlpha = t < 1 ? 0.92 : 0.92 * (1 - (t - 1) / 0.5);
+    ctx.fillStyle = flood.color; ctx.beginPath();
+    for (let i = 0; i <= 48; i++) {
+      const a = i / 48 * 6.283, rr = r * (1 + 0.05 * Math.sin(a * 6 + t * 10) + 0.03 * Math.sin(a * 11 - t * 7));
+      i ? ctx.lineTo(flood.x + Math.cos(a) * rr, flood.y + Math.sin(a) * rr) : ctx.moveTo(flood.x + rr, flood.y);
+    }
+    ctx.fill();
+  }
+
+  // Boss en pixel art
+  const cell = BOSS_TAM / 9;
+  ctx.globalAlpha = golpeCD > 0 && (golpeCD * 20 | 0) % 2 ? 0.4 : 1;
+  ctx.fillStyle = bossFase === 'aviso' ? K.neon : K.boss;
+  BOSS_PIX.forEach((fila, j) => [...fila].forEach((ch, i) => {
+    if (ch === '#') ctx.fillRect(Math.round(B.x - BOSS_TAM / 2 + i * cell), Math.round(B.y - BOSS_TAM / 2 + j * cell), cell, cell);
+  }));
+  ctx.globalAlpha = 1;
+
+  // Ondas del boss
+  ctx.strokeStyle = K.neon; ctx.lineWidth = 6;
+  for (const o of ondas) { ctx.globalAlpha = o.hit ? 0.15 : 0.8; ctx.beginPath(); ctx.arc(B.x, B.y, o.r, 0, 6.283); ctx.stroke(); }
+
+  // Rastro y cubo
+  estela.forEach((p, i) => {
+    const t = (i + 1) / estela.length;
+    ctx.globalAlpha = t * (p.estado === 'ataque' ? 0.5 : 0.2);
+    ctx.fillStyle = p.estado === 'ataque' ? K.neon : K.cubo;
+    const s = TAMANO * (0.6 + 0.4 * t); ctx.fillRect(p.x - s / 2, p.y - s / 2, s, s);
+  });
+  ctx.globalAlpha = estado === 'recuperacion' ? 0.35 : 1;
+  ctx.fillStyle = estado === 'ataque' ? K.neon : estado === 'parry' ? K.parry : K.cubo;
+  ctx.fillRect(cubo.x - TAMANO / 2, cubo.y - TAMANO / 2, TAMANO, TAMANO);
+  ctx.globalAlpha = 1;
+
+  // Partículas (cuadritos que se encogen y titilan al morir)
+  for (const p of particulas) {
+    const k = p.t / p.max; if (k > 0.6 && (p.t * 30 | 0) % 2) continue;
+    ctx.globalAlpha = 1 - k; ctx.fillStyle = p.c;
+    const s = Math.max(1, Math.round(p.s * (1 - 0.5 * k))); ctx.fillRect(Math.round(p.x), Math.round(p.y), s, s);
+  }
+  ctx.restore(); ctx.globalAlpha = 1;
+
+  // Barras de vida (arriba: boss, abajo: tú)
+  const bw = W * 0.6, bx = (W - bw) / 2, by = 64;
+  ctx.fillStyle = K.texto; ctx.globalAlpha = 0.15; ctx.fillRect(bx, by, bw, 8); ctx.fillRect(bx, by + 14, bw, 6);
+  ctx.globalAlpha = 1; ctx.fillStyle = K.boss; ctx.fillRect(bx, by, bw * vidaB / VIDA_BOSS, 8);
+  ctx.fillStyle = K.cubo; ctx.fillRect(bx, by + 14, bw * vidaJ / VIDA_JUGADOR, 6);
+  if (fin > 0) { ctx.fillStyle = K.texto; ctx.font = 'bold 38px "Trebuchet MS", sans-serif'; ctx.textAlign = 'center'; ctx.fillText(mensaje, W / 2, H * 0.3); }
+}
+
+let anterior = performance.now();
+function ciclo(ahora) {
+  const dt = Math.min((ahora - anterior) / 1000, 0.05); anterior = ahora;
+  leerColores(); actualizar(dt); dibujar(); requestAnimationFrame(ciclo);
+}
+
+/* ============ 8. ARRANQUE ============ */
+document.getElementById('empezar').addEventListener('click', async () => {
+  try {
+    if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function')
+      permiso = await DeviceOrientationEvent.requestPermission();
+  } catch (err) { permiso = 'error'; }
+  setTimeout(() => {
+    calibrar(); reiniciar();
+    document.getElementById('menu').style.display = 'none';
+    document.getElementById('calibrar').style.display = 'block';
+    const est = document.getElementById('estado');
+    est.textContent = (hayGiroscopio ? 'Giroscopio activo' : 'Sin giroscopio: arrastra el dedo') + ' · Izquierda: parry · Derecha: ataque';
+    setTimeout(() => { est.style.display = 'none'; }, 6000);
+  }, 900);
+});
+document.getElementById('calibrar').addEventListener('click', calibrar);
+requestAnimationFrame(ciclo);
+</script>
+</body>
+</html>
